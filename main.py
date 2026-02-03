@@ -4,22 +4,68 @@ import mss
 import numpy as np
 import cv2
 import pygetwindow as gw
-import requests # <--- NEEDED FOR API
-import base64   # <--- NEEDED TO CONVERT IMAGE TO TEXT
-from PyQt6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, 
-                             QLabel, QPushButton, QStackedWidget, QProgressBar,
-                             QLineEdit, QTextEdit, QScrollArea, QFrame)
-from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal, QPoint
-from PyQt6.QtGui import QImage, QPixmap, QFont
-from PyQt6.QtWidgets import QSizePolicy # <--- Make sure to import this at the top!
-import speech_recognition as sr
 import requests
+import base64
 import io
 import wave
-from PyQt6.QtCore import QThread, pyqtSignal, QUrl
+import os
+from pathlib import Path
+from typing import Optional
+
+# --- New Imports for TTS ---
+from gtts import gTTS 
+
+from PyQt6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, 
+                             QLabel, QPushButton, QStackedWidget, QProgressBar,
+                             QLineEdit, QTextEdit, QScrollArea, QFrame, QSizePolicy,
+                             QComboBox)  
+from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal, QPoint, QUrl
+from PyQt6.QtGui import QImage, QPixmap, QFont
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
+import speech_recognition as sr
+
+
 # ==========================================
-# WORKER THREAD (Handles Video Capture)
+# 1. GOOGLE TTS IMPLEMENTATION
+# ==========================================
+class GoogleTTS:
+    """Text-to-Speech using Google TTS (gTTS)"""
+    
+    def __init__(self, language: str = 'en', slow: bool = False):
+        self.language = language
+        self.slow = slow
+    
+    def speak(self, text: str, output_path: str, language: Optional[str] = None, slow: Optional[bool] = None) -> str:
+        if not text:
+            # Avoid crashing on empty text
+            print("Warning: TTS received empty text.")
+            return ""
+        
+        lang = language or self.language
+        is_slow = slow if slow is not None else self.slow
+        
+        print(f"Generating speech for: '{text[:30]}...'")
+        
+        # Create TTS object
+        try:
+            tts = gTTS(text=text, lang=lang, slow=is_slow)
+            
+            # Save to file
+            output_path = Path(output_path)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            
+            # Save absolute path to ensure QMediaPlayer finds it
+            abs_path = str(output_path.resolve())
+            tts.save(abs_path)
+            print(f"Audio saved to: {abs_path}")
+            
+            return abs_path
+        except Exception as e:
+            print(f"TTS Error: {e}")
+            return ""
+
+# ==========================================
+# 2. WORKER THREAD (Handles Video Capture)
 # ==========================================
 class WindowCaptureWorker(QThread):
     frame_captured = pyqtSignal(QImage)
@@ -33,7 +79,7 @@ class WindowCaptureWorker(QThread):
         self.api_url = "https://example.com/api/v1/upload_frame" # REPLACE THIS
         self.api_key = "YOUR_API_KEY_HERE"                       # REPLACE THIS
         self.last_api_time = 0
-        self.api_interval = 1.0  # Send frame to API every 1.0 seconds
+        self.api_interval = 1.0 
 
     def run(self):
         with mss.mss() as sct:
@@ -55,84 +101,213 @@ class WindowCaptureWorker(QThread):
                     frame_np = np.array(img)
                     frame_bgr = cv2.cvtColor(frame_np, cv2.COLOR_BGRA2BGR)
 
-                    # 2. Update GUI Preview (Keep this fast, 30FPS)
+                    # 2. Update GUI Preview
                     frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
                     h, w, ch = frame_rgb.shape
                     qt_image = QImage(frame_rgb.data, w, h, ch * w, QImage.Format.Format_RGB888)
                     self.frame_captured.emit(qt_image)
 
-                    # 3. API SEND LOGIC (Throttled to 1 FPS)
+                    # 3. API SEND LOGIC
                     if time.time() - self.last_api_time > self.api_interval:
-                        self.send_frame_to_api(frame_bgr)
+                        # self.send_frame_to_api(frame_bgr) # Uncomment to enable API
                         self.last_api_time = time.time()
                     
-                    # Small sleep to save CPU
                     time.sleep(0.03) 
 
                 except Exception as e:
                     print(f"Capture Loop Error: {e}")
                     break
+    
+    def stop(self):
+        self.running = False
+        self.wait()
 
     def send_frame_to_api(self, frame_bgr):
-        """
-        Compresses the image and sends it to the External App API.
-        """
         try:
-            # A. Resize to make upload faster (Optional, but recommended)
-            # Most AI APIs don't need 4K images. 640x480 is usually enough.
             resized_frame = cv2.resize(frame_bgr, (640, 480))
-
-            # B. Encode to JPG in memory
             _, buffer = cv2.imencode('.jpg', resized_frame)
-            
-            # C. Convert to Base64 String (Standard format for APIs)
             jpg_as_text = base64.b64encode(buffer).decode('utf-8')
 
-            # D. Prepare the Payload
-            # NOTE: You must check your specific App API docs for the correct field names!
-            payload = {
-                "image": jpg_as_text,
-                "timestamp": time.time()
-            }
-            headers = {
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json"
-            }
+            payload = { "image": jpg_as_text, "timestamp": time.time() }
+            headers = { "Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json" }
 
-            # E. Send the Request
-            # We use a timeout so the app doesn't freeze if the internet is slow
-            print("Sending frame to API...")
-            response = requests.post(self.api_url, json=payload, headers=headers, timeout=2)
-            
-            # Check response
-            if response.status_code == 200:
-                print("API Success:", response.text)
-            else:
-                print(f"API Failed: {response.status_code} - {response.text}")
+            requests.post(self.api_url, json=payload, headers=headers, timeout=2)
 
         except Exception as e:
             print(f"API Send Error: {e}")
+
 # ==========================================
-# SCREEN 2: CHAT INTERFACE
+# 3. VOICE WORKER (Updated with GoogleTTS)
+# ==========================================
+class VoiceWorker(QThread):
+    status_update = pyqtSignal(str)      
+    chat_update = pyqtSignal(str, bool) 
+    
+    def __init__(self):
+        super().__init__()
+        self.running = True
+        self.recognizer = sr.Recognizer()
+        
+        # --- CONFIGURATION ---
+        self.WAKE_WORD = "genius"  
+        self.API_URL = "http://localhost:5000/api/process_audio_command" 
+        
+        # --- INITIALIZE GOOGLE TTS ---
+        self.tts = GoogleTTS(language='en')
+
+        # Audio Player Setup
+        self.player = QMediaPlayer()
+        self.audio_output = QAudioOutput()
+        self.player.setAudioOutput(self.audio_output)
+
+    def run(self):
+        self.status_update.emit(f"Say '{self.WAKE_WORD}' to start...")
+        
+        with sr.Microphone() as source:
+            self.recognizer.adjust_for_ambient_noise(source, duration=1)
+            
+            while self.running:
+                try:
+                    print("Waiting for wake word...")
+                    audio = self.recognizer.listen(source, timeout=1, phrase_time_limit=5)
+                    
+                    try:
+                        text = self.recognizer.recognize_google(audio).lower()
+                        print(f"Heard: {text}")
+                        
+                        if self.WAKE_WORD in text:
+                            self.trigger_active_mode(source)
+                            
+                    except sr.UnknownValueError:
+                        pass 
+                        
+                except sr.WaitTimeoutError:
+                    pass 
+                except Exception as e:
+                    print(f"Voice Error: {e}")
+
+    def trigger_active_mode(self, source):
+        self.status_update.emit("Listening for command...")
+        
+        try:
+            command_audio = self.recognizer.listen(source, timeout=5, phrase_time_limit=10)
+            self.status_update.emit("Processing...")
+            
+            wav_data = io.BytesIO()
+            with wave.open(wav_data, "wb") as f:
+                f.setnchannels(1)
+                f.setsampwidth(command_audio.sample_width)
+                f.setframerate(command_audio.sample_rate)
+                f.writeframes(command_audio.get_raw_data())
+            wav_data.seek(0)
+            
+            self.send_to_api(wav_data)
+            
+        except sr.WaitTimeoutError:
+            self.status_update.emit("Timed out. Say 'Genius' again.")
+
+    def send_to_api(self, audio_file):
+        try:
+            # If you don't actually have a backend running yet, 
+            # you can simulate a response by uncommenting the block below:
+            '''
+            # SIMULATION BLOCK
+            time.sleep(1)
+            ai_text = "I heard you perfectly. I am generating this audio using Google TTS."
+            self.chat_update.emit(ai_text, False)
+            audio_path = self.tts.speak(ai_text, "response.mp3")
+            if audio_path: self.play_audio(audio_path)
+            self.status_update.emit(f"Say '{self.WAKE_WORD}'...")
+            return
+            '''
+
+            files = {'file': ('command.wav', audio_file, 'audio/wav')}
+            
+            # Send POST request
+            response = requests.post(self.API_URL, files=files, timeout=10)
+            
+            if response.status_code == 200:
+                data = response.json()
+                
+                # 1. Get Text Response
+                ai_text = data.get("text", "I processed your request.")
+                self.chat_update.emit(ai_text, False) 
+                
+                # 2. GENERATE AUDIO LOCALLY USING GOOGLE TTS
+                # We ignore 'audio_url' from API and use 'text' instead
+                self.status_update.emit("Generating Speech...")
+                
+                # Save to a generic filename (will be overwritten each time)
+                audio_path = self.tts.speak(ai_text, "response.mp3")
+                
+                # 3. Play the generated file
+                if audio_path:
+                    self.play_audio(audio_path)
+                
+                self.status_update.emit(f"Say '{self.WAKE_WORD}'...")
+            else:
+                self.status_update.emit("API Error")
+                print(response.text)
+                
+        except Exception as e:
+            self.status_update.emit("Connection Failed")
+            print(f"API Send Error: {e}")
+
+    def play_audio(self, file_path):
+        # Stop previous playback if any
+        self.player.stop()
+        
+        # Load local file
+        # Note: We must use QUrl.fromLocalFile for local paths
+        url = QUrl.fromLocalFile(file_path)
+        self.player.setSource(url)
+        self.player.play()
+
+    def stop(self):
+        self.running = False
+        self.wait()
+# ==========================================
+# STATISTICS SCREEN (Restored)
+# ==========================================
+class StatisticsScreen(QWidget):
+    def __init__(self):
+        super().__init__()
+        layout = QVBoxLayout()
+        layout.setContentsMargins(20, 20, 20, 20)
+        
+        lbl_title = QLabel("📊 Usage Statistics")
+        lbl_title.setStyleSheet("font-size: 18px; font-weight: bold; color: #333;")
+        layout.addWidget(lbl_title)
+        
+        # Example Content
+        stats_container = QFrame()
+        stats_container.setStyleSheet("background-color: #f5f5f5; border-radius: 10px; padding: 15px;")
+        stats_layout = QVBoxLayout(stats_container)
+        
+        stats_layout.addWidget(QLabel("Commands Processed: 12"))
+        stats_layout.addWidget(QLabel("Active Time: 00:45:20"))
+        stats_layout.addWidget(QLabel("API Latency: 120ms"))
+        
+        layout.addWidget(stats_container)
+        layout.addStretch()
+        
+        self.setLayout(layout)
+# ==========================================
+# 4. CHAT SCREEN
 # ==========================================
 class ChatScreen(QWidget):
     def __init__(self):
         super().__init__()
         
-        # 1. RENAME VARIABLE TO 'main_layout' TO AVOID CONFLICT
         self.main_layout = QVBoxLayout()
         self.main_layout.setContentsMargins(0, 0, 0, 0)
         self.setLayout(self.main_layout)
 
-        # 2. STATUS LABEL (For Voice)
         self.lbl_status = QLabel("Initializing Voice...")
         self.lbl_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_status.setStyleSheet("color: #666; font-style: italic; font-size: 12px; margin: 5px;")
-        
-        # Add to the new variable name
         self.main_layout.addWidget(self.lbl_status)
 
-        # 3. SCROLL AREA
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setStyleSheet("border: none; background-color: #f9f9f9;")
@@ -145,7 +320,6 @@ class ChatScreen(QWidget):
         self.scroll_area.setWidget(self.msg_container)
         self.main_layout.addWidget(self.scroll_area)
 
-        # 4. INPUT AREA
         input_container = QWidget()
         input_container.setStyleSheet("background-color: white; border-top: 1px solid #ddd;")
         input_layout = QHBoxLayout(input_container)
@@ -165,8 +339,7 @@ class ChatScreen(QWidget):
         input_layout.addWidget(self.btn_send)
         self.main_layout.addWidget(input_container)
 
-        # 5. START VOICE THREAD
-        # Make sure you have the VoiceWorker class defined in your file!
+        # Start Voice Thread
         self.voice_thread = VoiceWorker()
         self.voice_thread.status_update.connect(self.lbl_status.setText)
         self.voice_thread.chat_update.connect(self.add_bubble)
@@ -179,8 +352,9 @@ class ChatScreen(QWidget):
         if not text: return
         self.add_bubble(text, is_user=True)
         self.input_field.clear()
-        # Simulated text response
-        QTimer.singleShot(600, lambda: self.add_bubble("I heard: " + text, is_user=False))
+        
+        # Simulate interaction manually if needed
+        # QTimer.singleShot(600, lambda: self.add_bubble("I heard: " + text, is_user=False))
 
     def add_bubble(self, text, is_user):
         row_widget = QWidget()
@@ -205,7 +379,10 @@ class ChatScreen(QWidget):
         QTimer.singleShot(10, lambda: self.scroll_area.verticalScrollBar().setValue(self.scroll_area.verticalScrollBar().maximum()))
 
 # ==========================================
-# SCREEN 3: WINDOW SHARING
+# 5. SCREEN SHARE SCREEN
+# ==========================================
+# ==========================================
+# 5. SCREEN SHARE SCREEN (Updated with Dropdown)
 # ==========================================
 class ScreenShareScreen(QWidget):
     def __init__(self):
@@ -219,33 +396,79 @@ class ScreenShareScreen(QWidget):
         lbl.setStyleSheet("font-size: 18px; font-weight: bold;")
         layout.addWidget(lbl)
 
-        self.input_window_name = QLineEdit()
-        self.input_window_name.setPlaceholderText("Enter Window Name (e.g., Notepad)")
-        layout.addWidget(self.input_window_name)
+        # --- SELECTION AREA ---
+        select_layout = QHBoxLayout()
+        
 
+        # Dropdown for windows
+        self.combo_windows = QComboBox()
+        
+        # ADD THIS STYLESHEET
+        self.combo_windows.setStyleSheet("""
+            QComboBox {
+                padding: 5px;
+                border: 1px solid #ccc;
+                border-radius: 5px;
+                background-color: white; /* Main box background */
+                color: black;
+            }
+            QComboBox::drop-down {
+                border: none;
+            }
+            QComboBox::down-arrow {
+                image: none; /* Optional: Uses default arrow if not set */
+                border-left: 1px solid #ccc;
+                width: 15px;
+            }
+            /* This specific part fixes the dropdown list transparency */
+            QComboBox QAbstractItemView {
+                background-color: white;
+                border: 1px solid #ccc;
+                selection-background-color: #3498db;
+                color: black;
+            }
+        """)
+        
+        select_layout.addWidget(self.combo_windows)
+        
+        # Refresh button (small icon or text)
+        self.btn_refresh = QPushButton("🔄")
+        self.btn_refresh.setFixedSize(30, 30)
+        self.btn_refresh.setToolTip("Refresh Window List")
+        self.btn_refresh.clicked.connect(self.populate_window_list)
+        select_layout.addWidget(self.btn_refresh)
+        
+        layout.addLayout(select_layout)
+
+        # Start/Stop Button
         self.btn_toggle = QPushButton("Start Sharing")
         self.btn_toggle.clicked.connect(self.toggle_sharing)
         self.btn_toggle.setStyleSheet("background-color: #3498db; color: white; padding: 10px; border-radius: 5px;")
         layout.addWidget(self.btn_toggle)
 
-        # ... inside ScreenShareScreen __init__ ...
-
-
-
-# 4. The Video Display Area
-        self.video_label = QLabel("Video Feed")
+        # Video Feed
+        self.video_label = QLabel("Select a window above")
         self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.video_label.setStyleSheet("background-color: black; color: white; border-radius: 10px;")
-
-        # FIX START: Prevent the label from expanding the window
+        
         self.video_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.video_label.setScaledContents(True) 
         self.video_label.setMinimumHeight(200) 
-        self.video_label.setMaximumHeight(300) # Force it to stay small
-        # FIX END
+        self.video_label.setMaximumHeight(300) 
         layout.addWidget(self.video_label)
 
         self.setLayout(layout)
+        
+        # Populate list on startup
+        self.populate_window_list()
+
+    def populate_window_list(self):
+        """Fetches all visible window titles and adds them to the dropdown."""
+        self.combo_windows.clear()
+        windows = gw.getAllTitles()
+        # Filter out empty strings and the app's own window
+        clean_list = [w for w in windows if w.strip() and w != "AI Assistant"]
+        self.combo_windows.addItems(sorted(clean_list))
 
     def toggle_sharing(self):
         if self.worker is not None and self.worker.isRunning():
@@ -254,25 +477,31 @@ class ScreenShareScreen(QWidget):
             self.btn_toggle.setText("Start Sharing")
             self.btn_toggle.setStyleSheet("background-color: #3498db; color: white; padding: 10px;")
             self.video_label.setText("Stopped")
+            self.combo_windows.setEnabled(True) # Re-enable dropdown
+            self.btn_refresh.setEnabled(True)
             return
 
-        target_name = self.input_window_name.text().strip()
+        target_name = self.combo_windows.currentText()
         if not target_name:
-            self.video_label.setText("Enter a name first!")
+            self.video_label.setText("No window selected!")
             return
 
         self.worker = WindowCaptureWorker(target_name)
         self.worker.frame_captured.connect(self.update_frame)
         self.worker.start()
         
-        self.btn_toggle.setText("Stop Sharing")
+        self.btn_toggle.setText(f"Stop Sharing ({target_name[:10]}...)")
         self.btn_toggle.setStyleSheet("background-color: #e74c3c; color: white; padding: 10px;")
+        
+        # Disable selection while sharing to prevent errors
+        self.combo_windows.setEnabled(False)
+        self.btn_refresh.setEnabled(False)
 
     def update_frame(self, qt_image):
         self.video_label.setPixmap(QPixmap.fromImage(qt_image))
 
 # ==========================================
-# MAIN CONTROLLER (The App Window)
+# 6. MAIN CONTROLLER
 # ==========================================
 class SmartAssistant(QWidget):
     def __init__(self):
@@ -283,7 +512,7 @@ class SmartAssistant(QWidget):
         self.drag_offset = None
         
         self.initUI()
-
+        
     def initUI(self):
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -323,11 +552,11 @@ class SmartAssistant(QWidget):
 
         # Stacked Screens
         self.stack = QStackedWidget()
-        #self.stack.addWidget(StatisticsScreen())    # Index 0
-        self.stack.addWidget(ChatScreen())          # Index 1
-        self.stack.addWidget(ScreenShareScreen())   # Index 2
+        self.stack.addWidget(StatisticsScreen())  # Index 0 (Restored)
+        self.stack.addWidget(ChatScreen())        # Index 1
+        self.stack.addWidget(ScreenShareScreen()) # Index 2
         
-        self.stack.setCurrentIndex(1) # Start on Chat
+        self.stack.setCurrentIndex(1) # Start on Chat (Index 1)
 
         # Navigation Bar
         nav_layout = QHBoxLayout()
@@ -335,7 +564,7 @@ class SmartAssistant(QWidget):
         
         btn_stats = QPushButton("Stats")
         btn_stats.clicked.connect(lambda: self.stack.setCurrentIndex(0))
-        
+
         btn_chat = QPushButton("Chat")
         btn_chat.clicked.connect(lambda: self.stack.setCurrentIndex(1))
 
@@ -360,7 +589,6 @@ class SmartAssistant(QWidget):
 
         self.layout.addWidget(self.main_container)
         self.layout.addWidget(self.bubble)
-
     # --- LOGIC ---
     def switch_to_bubble(self):
         self.is_bubble_mode = True
@@ -403,119 +631,6 @@ class SmartAssistant(QWidget):
             distance = (event.globalPosition().toPoint() - self.drag_start_point).manhattanLength()
             if distance < 5:
                 self.switch_to_normal()
-
-
-class VoiceWorker(QThread):
-    # Signals to update the UI
-    status_update = pyqtSignal(str)     # Updates the status label (e.g. "Listening...")
-    chat_update = pyqtSignal(str, bool) # Adds text to chat (Message, Is_User)
-    
-    def __init__(self):
-        super().__init__()
-        self.running = True
-        self.recognizer = sr.Recognizer()
-        
-        # --- CONFIGURATION ---
-        self.WAKE_WORD = "genius"  # The keyword to trigger recording
-        self.API_URL = "http://localhost:5000/api/process_audio_command" # REPLACE THIS
-        
-        # Audio Player Setup (For the AI's voice response)
-        self.player = QMediaPlayer()
-        self.audio_output = QAudioOutput()
-        self.player.setAudioOutput(self.audio_output)
-
-    def run(self):
-        self.status_update.emit(f"Say '{self.WAKE_WORD}' to start...")
-        
-        with sr.Microphone() as source:
-            # Adjust for background noise once at startup
-            self.recognizer.adjust_for_ambient_noise(source, duration=1)
-            
-            while self.running:
-                try:
-                    # 1. PASSIVE LISTENING (Waiting for Wake Word)
-                    # listen() waits until it hears sound, then records until silence.
-                    print("Waiting for wake word...")
-                    audio = self.recognizer.listen(source, timeout=1, phrase_time_limit=5)
-                    
-                    # 2. CHECK FOR KEYWORD (Using Google's offline/online hybrid)
-                    # We convert speech to text to check for the word.
-                    try:
-                        text = self.recognizer.recognize_google(audio).lower()
-                        print(f"Heard: {text}")
-                        
-                        if self.WAKE_WORD in text:
-                            self.trigger_active_mode(source)
-                            
-                    except sr.UnknownValueError:
-                        pass # Heard noise but no words
-                        
-                except sr.WaitTimeoutError:
-                    pass # Silence for too long, just loop again
-                except Exception as e:
-                    print(f"Voice Error: {e}")
-
-    def trigger_active_mode(self, source):
-        """Called when Wake Word is detected"""
-        
-        # 1. Notify UI
-        self.status_update.emit("Listening for command...")
-        # Play a 'beep' sound here if you have one
-        
-        # 2. RECORD THE ACTUAL COMMAND
-        try:
-            command_audio = self.recognizer.listen(source, timeout=5, phrase_time_limit=10)
-            self.status_update.emit("Processing...")
-            
-            # 3. PREPARE AUDIO FOR API
-            # We must convert the raw audio to a WAV file in memory
-            wav_data = io.BytesIO()
-            with wave.open(wav_data, "wb") as f:
-                f.setnchannels(1)
-                f.setsampwidth(command_audio.sample_width)
-                f.setframerate(command_audio.sample_rate)
-                f.writeframes(command_audio.get_raw_data())
-            wav_data.seek(0)
-            
-            # 4. SEND TO API
-            self.send_to_api(wav_data)
-            
-        except sr.WaitTimeoutError:
-            self.status_update.emit("Timed out. Say 'Genius' again.")
-
-    def send_to_api(self, audio_file):
-        try:
-            # Prepare the upload
-            files = {'file': ('command.wav', audio_file, 'audio/wav')}
-            
-            # Send POST request
-            response = requests.post(self.API_URL, files=files, timeout=10)
-            
-            if response.status_code == 200:
-                data = response.json()
-                
-                # A. Handle Text Response
-                ai_text = data.get("text", "I processed your request.")
-                self.chat_update.emit(ai_text, False) # False = AI Message
-                
-                # B. Handle Audio Response (AI Voice)
-                # Assuming API returns a URL to the audio file or base64
-                audio_url = data.get("audio_url") 
-                if audio_url:
-                    self.play_audio(audio_url)
-                
-                self.status_update.emit(f"Say '{self.WAKE_WORD}'...")
-            else:
-                self.status_update.emit("API Error")
-                print(response.text)
-                
-        except Exception as e:
-            self.status_update.emit("Connection Failed")
-            print(f"API Send Error: {e}")
-
-    def play_audio(self, url):
-        self.player.setSource(QUrl(url))
-        self.player.play()
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
